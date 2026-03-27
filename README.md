@@ -42,21 +42,21 @@ export NOTILENS_SECRET=your-secret
 
 ```bash
 # Task lifecycle
-notilens task.queue                      --agent my-agent --task email
-notilens task.start                      --agent my-agent --task email
-notilens task.progress  "Fetching data"  --agent my-agent --task email
-notilens task.loop      "Item 5/100"     --agent my-agent --task email
-notilens task.retry                      --agent my-agent --task email
-notilens task.pause     "Rate limited"   --agent my-agent --task email
-notilens task.resume    "Resuming"       --agent my-agent --task email
-notilens task.wait      "Awaiting tool"  --agent my-agent --task email
-notilens task.stop                       --agent my-agent --task email
-notilens task.error     "Quota hit"      --agent my-agent --task email
-notilens task.fail      "Fatal error"    --agent my-agent --task email
-notilens task.timeout   "Timed out"      --agent my-agent --task email
-notilens task.cancel    "Cancelled"      --agent my-agent --task email
-notilens task.terminate "Force stop"     --agent my-agent --task email
-notilens task.complete  "Done!"          --agent my-agent --task email
+notilens queue                      --agent my-agent --task email
+notilens start                      --agent my-agent --task email
+notilens progress  "Fetching data"  --agent my-agent --task email
+notilens loop      "Item 5/100"     --agent my-agent --task email
+notilens retry                      --agent my-agent --task email
+notilens pause     "Rate limited"   --agent my-agent --task email
+notilens resume    "Resuming"       --agent my-agent --task email
+notilens wait      "Awaiting tool"  --agent my-agent --task email
+notilens stop                       --agent my-agent --task email
+notilens error     "Quota hit"      --agent my-agent --task email
+notilens fail      "Fatal error"    --agent my-agent --task email
+notilens timeout   "Timed out"      --agent my-agent --task email
+notilens cancel    "Cancelled"      --agent my-agent --task email
+notilens terminate "Force stop"     --agent my-agent --task email
+notilens complete  "Done!"          --agent my-agent --task email
 
 # Output / Input
 notilens output.generate "Report ready"  --agent my-agent --task email
@@ -99,13 +99,13 @@ NotiLens automatically tracks task timing. These fields are included in every no
 #!/bin/sh
 . ./notilens.sh   # or: source /usr/local/bin/notilens
 
-notilens task.start --agent my-agent --task email
+notilens start --agent my-agent --task email
 
-notilens task.progress "Fetching recipients..." --agent my-agent --task email
+notilens progress "Fetching recipients..." --agent my-agent --task email
 notilens metric tokens=512 --agent my-agent --task email
 
 notilens output.generate "Email ready" --agent my-agent --task email
-notilens task.complete "All done!" --agent my-agent --task email
+notilens complete "All done!" --agent my-agent --task email
 ```
 
 ## CI/CD Example (GitHub Actions)
@@ -113,7 +113,7 @@ notilens task.complete "All done!" --agent my-agent --task email
 ```yaml
 - name: Notify task start
   run: |
-    notilens task.start --agent my-agent --task build \
+    notilens start --agent my-agent --task build \
       --agent my-agent
   env:
     NOTILENS_TOKEN: ${{ secrets.NOTILENS_TOKEN }}
@@ -123,7 +123,7 @@ notilens task.complete "All done!" --agent my-agent --task email
   run: ./my-job.sh
 
 - name: Notify complete
-  run: notilens task.complete "Build passed" --agent my-agent --task build
+  run: notilens complete "Build passed" --agent my-agent --task build
   env:
     NOTILENS_TOKEN: ${{ secrets.NOTILENS_TOKEN }}
     NOTILENS_SECRET: ${{ secrets.NOTILENS_SECRET }}
@@ -135,12 +135,12 @@ notilens task.complete "All done!" --agent my-agent --task email
 #!/bin/sh
 . ./notilens.sh
 
-RUN_ID=$(notilens task.start --agent my-agent --task report)
+RUN_ID=$(notilens start --agent my-agent --task report)
 echo "Started run: $RUN_ID"
 
 # Subsequent commands find the run automatically via the label
-notilens task.progress "Working..." --agent my-agent --task report
-notilens task.complete "Done!" --agent my-agent --task report
+notilens progress "Working..." --agent my-agent --task report
+notilens complete "Done!" --agent my-agent --task report
 ```
 
 ## Requirements

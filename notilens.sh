@@ -172,7 +172,7 @@ _nl_resolve_run_id() {
     agent="$1"; label="$2"
     _RUN_ID=$(_nl_read_pointer "$agent" "$label")
     if [ -z "$_RUN_ID" ]; then
-        printf 'Error: No active run for task "%s" on agent "%s". Run task.start first.\n' "$label" "$agent" >&2
+        printf 'Error: No active run for task "%s" on agent "%s". Run start first.\n' "$label" "$agent" >&2
         return 1
     fi
 }
@@ -437,7 +437,7 @@ notilens() {
         _nl_remove_agent "$1" && printf 'Agent "%s" removed\n' "$1" || printf 'Agent "%s" not found\n' "$1" >&2
         ;;
 
-    task.queue)
+    queue)
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
         _nl_resolve_creds "$_AGENT" || return 1
@@ -457,7 +457,7 @@ notilens() {
         printf '%s\n' "$run_id"
         ;;
 
-    task.start)
+    start)
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
         _nl_resolve_creds "$_AGENT" || return 1
@@ -484,7 +484,7 @@ notilens() {
         printf '%s\n' "$run_id"
         ;;
 
-    task.progress)
+    progress)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -495,7 +495,7 @@ notilens() {
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.loop)
+    loop)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -509,7 +509,7 @@ notilens() {
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.retry)
+    retry)
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
         _nl_resolve_creds "$_AGENT" || return 1
@@ -522,7 +522,7 @@ notilens() {
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.stop)
+    stop)
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
         _nl_resolve_creds "$_AGENT" || return 1
@@ -532,7 +532,7 @@ notilens() {
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.pause)
+    pause)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -546,7 +546,7 @@ notilens() {
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.resume)
+    resume)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -577,7 +577,7 @@ EOF
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.wait)
+    wait)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -591,7 +591,7 @@ EOF
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.error)
+    error)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -605,7 +605,7 @@ EOF
             "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
-    task.fail)
+    fail)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -618,7 +618,7 @@ EOF
         _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
-    task.timeout)
+    timeout)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -631,7 +631,7 @@ EOF
         _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
-    task.cancel)
+    cancel)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -644,7 +644,7 @@ EOF
         _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
-    task.terminate)
+    terminate)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -657,7 +657,7 @@ EOF
         _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
-    task.complete)
+    complete)
         msg="$1"; shift
         _nl_parse_flags "$@" || return 1
         if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
@@ -803,21 +803,21 @@ Usage:
   notilens remove-agent <agent>
 
 Task Lifecycle:
-  notilens task.queue           --agent <agent> --task <label>
-  notilens task.start           --agent <agent> --task <label>
-  notilens task.progress  "msg" --agent <agent> --task <label>
-  notilens task.loop      "msg" --agent <agent> --task <label>
-  notilens task.retry           --agent <agent> --task <label>
-  notilens task.stop            --agent <agent> --task <label>
-  notilens task.pause     "msg" --agent <agent> --task <label>
-  notilens task.resume    "msg" --agent <agent> --task <label>
-  notilens task.wait      "msg" --agent <agent> --task <label>
-  notilens task.error     "msg" --agent <agent> --task <label>
-  notilens task.fail      "msg" --agent <agent> --task <label>
-  notilens task.timeout   "msg" --agent <agent> --task <label>
-  notilens task.cancel    "msg" --agent <agent> --task <label>
-  notilens task.terminate "msg" --agent <agent> --task <label>
-  notilens task.complete  "msg" --agent <agent> --task <label>
+  notilens queue           --agent <agent> --task <label>
+  notilens start           --agent <agent> --task <label>
+  notilens progress  "msg" --agent <agent> --task <label>
+  notilens loop      "msg" --agent <agent> --task <label>
+  notilens retry           --agent <agent> --task <label>
+  notilens stop            --agent <agent> --task <label>
+  notilens pause     "msg" --agent <agent> --task <label>
+  notilens resume    "msg" --agent <agent> --task <label>
+  notilens wait      "msg" --agent <agent> --task <label>
+  notilens error     "msg" --agent <agent> --task <label>
+  notilens fail      "msg" --agent <agent> --task <label>
+  notilens timeout   "msg" --agent <agent> --task <label>
+  notilens cancel    "msg" --agent <agent> --task <label>
+  notilens terminate "msg" --agent <agent> --task <label>
+  notilens complete  "msg" --agent <agent> --task <label>
 
 Output / Input:
   notilens output.generate "msg" --agent <agent> [--task <label>]
@@ -840,7 +840,7 @@ Options:
   --tags "tag1,tag2"     --is_actionable true|false
 
 Notes:
-  --task is a semantic label (e.g. email, report). task.start prints the run_id.
+  --task is a semantic label (e.g. email, report). start prints the run_id.
   Concurrent runs of the same label never conflict — each gets a unique run_id.
 
 Other:
