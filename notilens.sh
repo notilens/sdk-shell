@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # NotiLens CLI — zero-dependency shell script
 # Usage: source notilens.sh or ./notilens.sh <command> [args]
-# Requires: curl, and either jq (optional) or awk for JSON building
+# Requires: curl, python3 (for state management and JSON building)
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 WEBHOOK_URL="https://hook.notilens.com/webhook/%s/send"
 CONFIG_FILE="$HOME/.notilens_config.json"
 
@@ -23,33 +23,15 @@ _nl_escape_json() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/$/\\n/g' | tr -d '\n' | sed 's/\\n$//'
 }
 
-_nl_build_json() {
-    # Usage: _nl_build_json key value key value ...
-    json="{"
-    first=1
-    while [ $# -ge 2 ]; do
-        key="$1"
-        val="$2"
-        shift 2
-        comma=""
-        [ $first -eq 0 ] && comma=","
-        first=0
-        # Detect boolean / number / null
-        case "$val" in
-            true|false|null) json="${json}${comma}\"${key}\":${val}" ;;
-            *[!0-9.]*|'')   json="${json}${comma}\"${key}\":\"$(_nl_escape_json "$val")\"" ;;
-            *)               json="${json}${comma}\"${key}\":${val}" ;;
-        esac
-    done
-    json="${json}}"
-    printf '%s' "$json"
+_nl_os_user() {
+    u="${USER:-${USERNAME:-}}"
+    [ -z "$u" ] && u="unknown"
+    printf '%s' "$u"
 }
 
 _nl_get_agent() {
     agent="$1"
     [ ! -f "$CONFIG_FILE" ] && return 1
-    # Extract token and secret using grep/sed (no jq needed)
-    # Config format: {"agent":{"token":"...","secret":"..."}}
     block=$(grep -o "\"${agent}\"[[:space:]]*:[[:space:]]*{[^}]*}" "$CONFIG_FILE" 2>/dev/null)
     [ -z "$block" ] && return 1
     _NL_TOKEN=$(printf '%s' "$block" | grep -o '"token"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
@@ -64,7 +46,6 @@ _nl_save_agent() {
         printf '{}' > "$CONFIG_FILE"
         chmod 600 "$CONFIG_FILE"
     fi
-    # Use python3/python to safely write JSON
     if command -v python3 >/dev/null 2>&1; then
         python3 - "$CONFIG_FILE" "$agent" "$token" "$secret" <<'EOF'
 import json, sys
@@ -76,12 +57,9 @@ cfg[agent] = {"token": token, "secret": secret}
 with open(path, "w") as f: json.dump(cfg, f, indent=2)
 EOF
     else
-        # Fallback: append/replace with sed
         if grep -q "\"${agent}\"" "$CONFIG_FILE" 2>/dev/null; then
-            # Replace existing — simplistic, works for single-line values
             sed -i.bak "s|\"${agent}\"[[:space:]]*:[[:space:]]*{[^}]*}|\"${agent}\":{\"token\":\"${token}\",\"secret\":\"${secret}\"}|g" "$CONFIG_FILE"
         else
-            # Insert before closing }
             sed -i.bak "s|}$|,\"${agent}\":{\"token\":\"${token}\",\"secret\":\"${secret}\"}}|" "$CONFIG_FILE"
         fi
         rm -f "${CONFIG_FILE}.bak"
@@ -120,14 +98,83 @@ EOF
     fi
 }
 
-# ── State file ────────────────────────────────────────────────────────────────
+# ── State & pointer files ──────────────────────────────────────────────────────
 
 _nl_state_file() {
-    agent="$1"; task_id="$2"
-    user="${USER:-${USERNAME:-unknown}}"
+    # Keyed by run_id, not label
+    agent="$1"; run_id="$2"
+    user=$(_nl_os_user)
     a=$(printf '%s' "$agent"  | tr '/' '_')
-    t=$(printf '%s' "$task_id" | tr '/' '_')
-    printf '%s' "${TMPDIR:-/tmp}/notilens_${user}_${a}_${t}.json"
+    r=$(printf '%s' "$run_id" | tr '/' '_')
+    printf '%s' "${TMPDIR:-/tmp}/notilens_${user}_${a}_${r}.json"
+}
+
+_nl_pointer_file() {
+    agent="$1"; label="$2"
+    user=$(_nl_os_user)
+    a=$(printf '%s' "$agent" | tr '/' '_')
+    l=$(printf '%s' "$label" | tr '/' '_')
+    printf '%s' "${TMPDIR:-/tmp}/notilens_${user}_${a}_${l}.ptr"
+}
+
+_nl_read_pointer() {
+    # Returns run_id stored in pointer file, or empty string
+    pf=$(_nl_pointer_file "$1" "$2")
+    [ -f "$pf" ] && cat "$pf" || printf ''
+}
+
+_nl_write_pointer() {
+    pf=$(_nl_pointer_file "$1" "$2")
+    printf '%s' "$3" > "$pf"
+}
+
+_nl_delete_pointer() {
+    pf=$(_nl_pointer_file "$1" "$2")
+    rm -f "$pf"
+}
+
+_nl_gen_run_id() {
+    ms=$(_nl_now_ms)
+    if command -v python3 >/dev/null 2>&1; then
+        hex=$(python3 -c "import random; print(format(random.randint(0, 0xffffffff), '08x'))")
+    else
+        hex=$(printf '%08x' $((RANDOM * RANDOM & 0xffffffff)))
+    fi
+    printf 'run_%s_%s' "$ms" "$hex"
+}
+
+_nl_cleanup_stale() {
+    agent="$1"
+    user=$(_nl_os_user)
+    prefix="notilens_${user}_${agent}_"
+    tmpdir="${TMPDIR:-/tmp}"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$tmpdir" "$prefix" <<'EOF'
+import os, sys, time
+tmpdir, prefix = sys.argv[1], sys.argv[2]
+cutoff = time.time() - 86400
+try:
+    for name in os.listdir(tmpdir):
+        if not name.startswith(prefix): continue
+        if not (name.endswith(".json") or name.endswith(".ptr")): continue
+        path = os.path.join(tmpdir, name)
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except: pass
+except: pass
+EOF
+    fi
+}
+
+_nl_resolve_run_id() {
+    # Sets _RUN_ID from pointer file; exits with error if not found
+    agent="$1"; label="$2"
+    _RUN_ID=$(_nl_read_pointer "$agent" "$label")
+    if [ -z "$_RUN_ID" ]; then
+        printf 'Error: No active run for task "%s" on agent "%s". Run task.start first.\n' "$label" "$agent" >&2
+        return 1
+    fi
 }
 
 _nl_read_state() {
@@ -137,9 +184,7 @@ _nl_read_state() {
 
 _nl_write_state() {
     sf="$1"; shift
-    # Args: key value key value ...
     if command -v python3 >/dev/null 2>&1; then
-        args="$*"
         python3 - "$sf" "$@" <<'EOF'
 import json, sys
 path = sys.argv[1]
@@ -169,11 +214,14 @@ try:
 except: d = {}
 for i in range(0, len(args), 2):
     k, v = args[i], args[i+1]
-    try: v = int(v)
-    except ValueError:
-        try: v = float(v)
-        except ValueError: pass
-    d[k] = v
+    if v == "null":
+        d[k] = None
+    else:
+        try: v = int(v)
+        except ValueError:
+            try: v = float(v)
+            except ValueError: pass
+        d[k] = v
 with open(path, "w") as f: json.dump(d, f, indent=2)
 EOF
     fi
@@ -181,23 +229,6 @@ EOF
 
 _nl_delete_state() {
     rm -f "$1"
-}
-
-_nl_calc_duration() {
-    sf="$1"
-    [ ! -f "$sf" ] && printf '0' && return
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$sf" <<'EOF'
-import json, time, sys
-try:
-    with open(sys.argv[1]) as f: d = json.load(f)
-    start = d.get("start_time", 0)
-    print(int(time.time()*1000) - start if start else 0)
-except: print(0)
-EOF
-    else
-        printf '0'
-    fi
 }
 
 _nl_get_state_val() {
@@ -208,7 +239,7 @@ _nl_get_state_val() {
 import json, sys
 try:
     with open(sys.argv[1]) as f: d = json.load(f)
-    print(d.get(sys.argv[2], 0))
+    print(d.get(sys.argv[2], 0) or 0)
 except: print(0)
 EOF
     else
@@ -216,7 +247,7 @@ EOF
     fi
 }
 
-# ── Event type ────────────────────────────────────────────────────────────────
+# ── Event type ─────────────────────────────────────────────────────────────────
 
 _nl_event_type() {
     case "$1" in
@@ -235,46 +266,76 @@ _nl_actionable_default() {
     esac
 }
 
-# ── Core send ─────────────────────────────────────────────────────────────────
+# ── Core send ──────────────────────────────────────────────────────────────────
 
 _nl_send() {
-    event="$1"; message="$2"; agent="$3"; task_id="$4"
-    token="$5"; secret="$6"
-    ev_type="$7"; is_actionable="$8"
-    image_url="$9"; open_url="${10}"; download_url="${11}"; tags="${12}"
+    # Args: event message agent label run_id token secret [ev_type] [is_actionable]
+    #       [image_url] [open_url] [download_url] [tags]
+    event="$1"; message="$2"; agent="$3"; label="$4"; run_id="$5"
+    token="$6"; secret="$7"; ev_type="$8"; is_actionable="$9"
+    image_url="${10}"; open_url="${11}"; download_url="${12}"; tags="${13}"
 
-    sf=$(_nl_state_file "$agent" "$task_id")
-    duration=$(_nl_get_state_val "$sf" "duration_ms")
-    retry_count=$(_nl_get_state_val "$sf" "retry_count")
-    loop_count=$(_nl_get_state_val "$sf" "loop_count")
-
-    title="${agent} | ${task_id} | ${event}"
-    [ -z "$task_id" ] && title="${agent} | ${event}"
-
-    [ -z "$ev_type" ]        && ev_type=$(_nl_event_type "$event")
-    [ -z "$is_actionable" ]  && is_actionable=$(_nl_actionable_default "$event")
+    [ -z "$ev_type" ]       && ev_type=$(_nl_event_type "$event")
+    [ -z "$is_actionable" ] && is_actionable=$(_nl_actionable_default "$event")
 
     ts=$(python3 -c "import time; print(round(time.time(),3))" 2>/dev/null || echo "0")
 
+    if [ -n "$label" ]; then
+        title="${agent} | ${label} | ${event}"
+    else
+        title="${agent} | ${event}"
+    fi
+
     # Build meta
     meta_json="{\"agent\":\"${agent}\""
-    [ "$duration"    -gt 0 ] 2>/dev/null && meta_json="${meta_json},\"duration_ms\":${duration}"
-    [ "$retry_count" -gt 0 ] 2>/dev/null && meta_json="${meta_json},\"retry_count\":${retry_count}"
-    [ "$loop_count"  -gt 0 ] 2>/dev/null && meta_json="${meta_json},\"loop_count\":${loop_count}"
+    [ -n "$run_id" ] && meta_json="${meta_json},\"run_id\":\"${run_id}\""
+    [ -n "$label"  ] && meta_json="${meta_json},\"task\":\"$(_nl_escape_json "$label")\""
 
-    # Merge extra meta from state metrics
-    if command -v python3 >/dev/null 2>&1 && [ -f "$sf" ]; then
-        extra=$(python3 - "$sf" <<'EOF'
-import json, sys
+    if command -v python3 >/dev/null 2>&1 && [ -n "$run_id" ]; then
+        sf=$(_nl_state_file "$agent" "$run_id")
+        if [ -f "$sf" ]; then
+            extra=$(python3 - "$sf" <<'EOF'
+import json, time, sys
 try:
     with open(sys.argv[1]) as f: d = json.load(f)
-    m = d.get("metrics", {})
-    if m:
-        print("," + ",".join(f'"{k}":{json.dumps(v)}' for k,v in m.items()))
-except: pass
+except: d = {}
+now         = int(time.time() * 1000)
+start_time  = d.get("start_time", 0) or 0
+queued_at   = d.get("queued_at", 0) or 0
+pause_total = d.get("pause_total_ms", 0) or 0
+wait_total  = d.get("wait_total_ms", 0) or 0
+paused_at   = d.get("paused_at", 0) or 0
+wait_at     = d.get("wait_at", 0) or 0
+if paused_at > 0: pause_total += now - paused_at
+if wait_at   > 0: wait_total  += now - wait_at
+total_ms  = now - start_time if start_time > 0 else 0
+queue_ms  = start_time - queued_at if (start_time > 0 and queued_at > 0) else 0
+active_ms = max(0, total_ms - pause_total - wait_total)
+parts = []
+if total_ms  > 0: parts.append(f'"total_duration_ms":{total_ms}')
+if queue_ms  > 0: parts.append(f'"queue_ms":{queue_ms}')
+if pause_total > 0: parts.append(f'"pause_ms":{pause_total}')
+if wait_total  > 0: parts.append(f'"wait_ms":{wait_total}')
+if active_ms > 0: parts.append(f'"active_ms":{active_ms}')
+rc = d.get("retry_count", 0) or 0
+lc = d.get("loop_count", 0) or 0
+ec = d.get("error_count", 0) or 0
+pc = d.get("pause_count", 0) or 0
+wc = d.get("wait_count", 0) or 0
+if rc > 0: parts.append(f'"retry_count":{rc}')
+if lc > 0: parts.append(f'"loop_count":{lc}')
+if ec > 0: parts.append(f'"error_count":{ec}')
+if pc > 0: parts.append(f'"pause_count":{pc}')
+if wc > 0: parts.append(f'"wait_count":{wc}')
+m = d.get("metrics", {}) or {}
+for k, v in m.items():
+    parts.append(f'"{k}":{json.dumps(v)}')
+if parts:
+    print("," + ",".join(parts))
 EOF
 )
-        meta_json="${meta_json}${extra}"
+            meta_json="${meta_json}${extra}"
+        fi
     fi
     meta_json="${meta_json}}"
 
@@ -286,7 +347,7 @@ EOF
         "$(_nl_escape_json "$message")" \
         "$ev_type" \
         "$(_nl_escape_json "$agent")" \
-        "$(_nl_escape_json "$task_id")" \
+        "$(_nl_escape_json "$label")" \
         "$is_actionable" \
         "$(_nl_escape_json "$image_url")" \
         "$(_nl_escape_json "$open_url")" \
@@ -295,60 +356,53 @@ EOF
         "$ts" \
         "$meta_json")
 
+    # Fire-and-forget — background curl, never blocks the caller
     curl -sf -X POST "$url" \
         -H "Content-Type: application/json" \
         -H "X-NOTILENS-KEY: $secret" \
         -H "User-Agent: NotiLens-SDK/$VERSION" \
         -d "$payload" \
         --max-time 10 \
-        -o /dev/null || true
-
-    sleep 0.3
+        -o /dev/null 2>/dev/null &
 }
 
-_nl_send_event() {
-    event="$1"; message="$2"
-    # Parse flags from remaining args
-    agent=""; task_id=""; ev_type=""; is_actionable=""
-    image_url=""; open_url=""; download_url=""; tags=""
-    shift 2
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --agent)         agent="$2";        shift 2 ;;
-            --task)          task_id="$2";      shift 2 ;;
-            --type)          ev_type="$2";      shift 2 ;;
-            --image_url)     image_url="$2";    shift 2 ;;
-            --open_url)      open_url="$2";     shift 2 ;;
-            --download_url)  download_url="$2"; shift 2 ;;
-            --tags)          tags="$2";         shift 2 ;;
-            --is_actionable) is_actionable="$2";shift 2 ;;
-            *) shift ;;
-        esac
-    done
-
-    if [ -z "$agent" ]; then
-        printf 'Error: --agent is required\n' >&2; return 1
-    fi
-
-    # Resolve credentials: env vars → config file
-    token="${NOTILENS_TOKEN:-}"
-    secret="${NOTILENS_SECRET:-}"
-    if [ -z "$token" ] || [ -z "$secret" ]; then
+_nl_resolve_creds() {
+    # Sets _NL_TOKEN and _NL_SECRET; returns 1 on failure
+    agent="$1"
+    _NL_TOKEN="${NOTILENS_TOKEN:-}"
+    _NL_SECRET="${NOTILENS_SECRET:-}"
+    if [ -z "$_NL_TOKEN" ] || [ -z "$_NL_SECRET" ]; then
         if ! _nl_get_agent "$agent"; then
             printf 'Error: Agent "%s" not configured. Run: notilens init --agent %s --token TOKEN --secret SECRET\n' "$agent" "$agent" >&2
             return 1
         fi
-        [ -z "$token"  ] && token="$_NL_TOKEN"
-        [ -z "$secret" ] && secret="$_NL_SECRET"
+        [ -z "$_NL_TOKEN"  ] && _NL_TOKEN="$_NL_TOKEN"
+        [ -z "$_NL_SECRET" ] && _NL_SECRET="$_NL_SECRET"
     fi
-
-    [ -z "$task_id" ] && task_id="task_$(_nl_now_ms)"
-
-    _nl_send "$event" "$message" "$agent" "$task_id" "$token" "$secret" \
-             "$ev_type" "$is_actionable" "$image_url" "$open_url" "$download_url" "$tags"
 }
 
-# ── Commands ──────────────────────────────────────────────────────────────────
+_nl_parse_flags() {
+    # Parses common flags from args. Sets: _AGENT _LABEL _TYPE _IMAGE_URL _OPEN_URL _DOWNLOAD_URL _TAGS _IS_ACTIONABLE
+    _AGENT=""; _LABEL=""; _TYPE=""; _IMAGE_URL=""; _OPEN_URL=""; _DOWNLOAD_URL=""; _TAGS=""; _IS_ACTIONABLE=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --agent)         _AGENT="$2";          shift 2 ;;
+            --task)          _LABEL="$2";          shift 2 ;;
+            --type)          _TYPE="$2";           shift 2 ;;
+            --image_url)     _IMAGE_URL="$2";      shift 2 ;;
+            --open_url)      _OPEN_URL="$2";       shift 2 ;;
+            --download_url)  _DOWNLOAD_URL="$2";   shift 2 ;;
+            --tags)          _TAGS="$2";           shift 2 ;;
+            --is_actionable) _IS_ACTIONABLE="$2";  shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [ -z "$_AGENT" ]; then
+        printf 'Error: --agent is required\n' >&2; return 1
+    fi
+}
+
+# ── Commands ───────────────────────────────────────────────────────────────────
 
 notilens() {
     command="$1"; shift
@@ -370,7 +424,7 @@ notilens() {
             return 1
         fi
         _nl_save_agent "$agent" "$token" "$secret"
-        printf '✔ Agent "%s" saved\n' "$agent"
+        printf 'Agent "%s" saved\n' "$agent"
         ;;
 
     agents)
@@ -380,110 +434,244 @@ notilens() {
 
     remove-agent)
         [ -z "$1" ] && printf 'Usage: notilens remove-agent <agent>\n' >&2 && return 1
-        _nl_remove_agent "$1" && printf '✔ Agent "%s" removed\n' "$1" || printf 'Agent "%s" not found\n' "$1" >&2
+        _nl_remove_agent "$1" && printf 'Agent "%s" removed\n' "$1" || printf 'Agent "%s" not found\n' "$1" >&2
+        ;;
+
+    task.queue)
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_cleanup_stale "$_AGENT"
+        run_id=$(_nl_gen_run_id)
+        sf=$(_nl_state_file "$_AGENT" "$run_id")
+        _nl_write_state "$sf" \
+            agent "$_AGENT" task "$_LABEL" run_id "$run_id" \
+            queued_at "$(_nl_now_ms)" \
+            retry_count 0 loop_count 0 error_count 0 \
+            pause_count 0 wait_count 0 \
+            pause_total_ms 0 wait_total_ms 0
+        _nl_write_pointer "$_AGENT" "$_LABEL" "$run_id"
+        _nl_send "task.queued" "Task queued" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        printf '%s\n' "$run_id"
         ;;
 
     task.start)
-        agent=""; task_id=""
-        while [ $# -gt 0 ]; do
-            case "$1" in --agent) agent="$2"; shift 2 ;; --task) task_id="$2"; shift 2 ;; *) shift ;; esac
-        done
-        [ -z "$agent" ]   && printf 'Error: --agent is required\n' >&2 && return 1
-        [ -z "$task_id" ] && task_id="task_$(_nl_now_ms)"
-        sf=$(_nl_state_file "$agent" "$task_id")
-        _nl_write_state "$sf" agent "$agent" task "$task_id" start_time "$(_nl_now_ms)" retry_count 0 loop_count 0
-        _nl_send_event "task.started" "Task started" --agent "$agent" --task "$task_id"
-        printf '▶  Started: %s | %s\n' "$agent" "$task_id"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_cleanup_stale "$_AGENT"
+        # Reuse existing run_id if already queued, else generate new
+        run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        if [ -n "$run_id" ]; then
+            sf=$(_nl_state_file "$_AGENT" "$run_id")
+            _nl_update_state "$sf" start_time "$(_nl_now_ms)"
+        else
+            run_id=$(_nl_gen_run_id)
+            sf=$(_nl_state_file "$_AGENT" "$run_id")
+            _nl_write_state "$sf" \
+                agent "$_AGENT" task "$_LABEL" run_id "$run_id" \
+                start_time "$(_nl_now_ms)" \
+                retry_count 0 loop_count 0 error_count 0 \
+                pause_count 0 wait_count 0 \
+                pause_total_ms 0 wait_total_ms 0
+            _nl_write_pointer "$_AGENT" "$_LABEL" "$run_id"
+        fi
+        _nl_send "task.started" "Task started" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        printf '%s\n' "$run_id"
         ;;
 
     task.progress)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")"
-        _nl_send_event "task.progress" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        printf '⏳ Progress: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.progress" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
     task.loop)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
         count=$(( $(_nl_get_state_val "$sf" loop_count) + 1 ))
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")" loop_count "$count"
-        _nl_send_event "task.loop" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        printf '🔄 Loop (%s): %s | %s\n' "$count" "$_AGENT" "$_TASK_ID"
+        _nl_update_state "$sf" loop_count "$count"
+        _nl_send "task.loop" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
     task.retry)
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
         count=$(( $(_nl_get_state_val "$sf" retry_count) + 1 ))
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")" retry_count "$count"
-        _nl_send_event "task.retry" "Retrying task" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        printf '🔁 Retry: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_update_state "$sf" retry_count "$count"
+        _nl_send "task.retry" "Retrying task" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
     task.stop)
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        dur=$(_nl_calc_duration "$sf")
-        _nl_update_state "$sf" duration_ms "$dur"
-        _nl_send_event "task.stopped" "Task stopped" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        printf '⏹  Stopped: %s | %s (%s ms)\n' "$_AGENT" "$_TASK_ID" "$dur"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.stopped" "Task stopped" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    task.pause)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
+        count=$(( $(_nl_get_state_val "$sf" pause_count) + 1 ))
+        _nl_update_state "$sf" paused_at "$(_nl_now_ms)" pause_count "$count"
+        _nl_send "task.paused" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    task.resume)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
+        if command -v python3 >/dev/null 2>&1 && [ -f "$sf" ]; then
+            python3 - "$sf" <<'EOF'
+import json, time, sys
+path = sys.argv[1]
+try:
+    with open(path) as f: d = json.load(f)
+except: d = {}
+now = int(time.time() * 1000)
+paused_at = d.get("paused_at", 0) or 0
+wait_at   = d.get("wait_at", 0) or 0
+if paused_at > 0:
+    d["pause_total_ms"] = (d.get("pause_total_ms", 0) or 0) + (now - paused_at)
+    d["paused_at"] = None
+if wait_at > 0:
+    d["wait_total_ms"] = (d.get("wait_total_ms", 0) or 0) + (now - wait_at)
+    d["wait_at"] = None
+with open(path, "w") as f: json.dump(d, f, indent=2)
+EOF
+        fi
+        _nl_send "task.resumed" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    task.wait)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
+        count=$(( $(_nl_get_state_val "$sf" wait_count) + 1 ))
+        _nl_update_state "$sf" wait_at "$(_nl_now_ms)" wait_count "$count"
+        _nl_send "task.waiting" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
     task.error)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")" last_error "$msg"
-        _nl_send_event "task.error" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        printf '❌ Error: %s\n' "$msg" >&2
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
+        count=$(( $(_nl_get_state_val "$sf" error_count) + 1 ))
+        _nl_update_state "$sf" last_error "$msg" error_count "$count"
+        _nl_send "task.error" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
     task.fail)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")"
-        _nl_send_event "task.failed" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        _nl_delete_state "$sf"
-        printf '💥 Failed: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.failed" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        _nl_delete_state "$(_nl_state_file "$_AGENT" "$_RUN_ID")"
+        _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
     task.timeout)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")"
-        _nl_send_event "task.timeout" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        _nl_delete_state "$sf"
-        printf '⏰ Timeout: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.timeout" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        _nl_delete_state "$(_nl_state_file "$_AGENT" "$_RUN_ID")"
+        _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
     task.cancel)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")"
-        _nl_send_event "task.cancelled" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        _nl_delete_state "$sf"
-        printf '🚫 Cancelled: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.cancelled" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        _nl_delete_state "$(_nl_state_file "$_AGENT" "$_RUN_ID")"
+        _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
     task.terminate)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")"
-        _nl_send_event "task.terminated" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        _nl_delete_state "$sf"
-        printf '⚠  Terminated: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.terminated" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        _nl_delete_state "$(_nl_state_file "$_AGENT" "$_RUN_ID")"
+        _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
     task.complete)
         msg="$1"; shift
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
-        _nl_update_state "$sf" duration_ms "$(_nl_calc_duration "$sf")"
-        _nl_send_event "task.completed" "$msg" --agent "$_AGENT" --task "$_TASK_ID" "$@"
-        _nl_delete_state "$sf"
-        printf '✅ Completed: %s | %s\n' "$_AGENT" "$_TASK_ID"
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_creds "$_AGENT" || return 1
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        _nl_send "task.completed" "$msg" "$_AGENT" "$_LABEL" "$_RUN_ID" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        _nl_delete_state "$(_nl_state_file "$_AGENT" "$_RUN_ID")"
+        _nl_delete_pointer "$_AGENT" "$_LABEL"
         ;;
 
     metric)
-        # metric key=value [key=value ...] --agent <agent> --task <id>
+        # metric key=value [key=value ...] --agent <agent> --task <label>
         metrics=""
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -492,7 +680,10 @@ notilens() {
                 *) shift ;;
             esac
         done
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
         if command -v python3 >/dev/null 2>&1; then
             python3 - "$sf" $metrics <<'EOF'
 import json, sys
@@ -512,7 +703,7 @@ for kv in pairs:
         m[k] = v
 d["metrics"] = m
 with open(path, "w") as f: json.dump(d, f, indent=2)
-print("📊 Metrics:", ", ".join(f"{k}={v}" for k,v in m.items()))
+print("Metrics:", ", ".join(f"{k}={v}" for k,v in m.items()))
 EOF
         fi
         ;;
@@ -520,7 +711,10 @@ EOF
     metric.reset)
         key=""
         case "$1" in --*) ;; *) key="$1"; shift ;; esac
-        _nl_parse_agent_task "$@"; sf=$(_nl_state_file "$_AGENT" "$_TASK_ID")
+        _nl_parse_flags "$@" || return 1
+        if [ -z "$_LABEL" ]; then printf 'Error: --task is required\n' >&2; return 1; fi
+        _nl_resolve_run_id "$_AGENT" "$_LABEL" || return 1
+        sf=$(_nl_state_file "$_AGENT" "$_RUN_ID")
         if command -v python3 >/dev/null 2>&1; then
             python3 - "$sf" "$key" <<'EOF'
 import json, sys
@@ -530,25 +724,73 @@ try:
 except: d = {}
 if key:
     d.setdefault("metrics", {}).pop(key, None)
-    print(f"📊 Metric '{key}' reset")
+    print(f"Metric '{key}' reset")
 else:
     d["metrics"] = {}
-    print("📊 All metrics reset")
+    print("All metrics reset")
 with open(path, "w") as f: json.dump(d, f, indent=2)
 EOF
         fi
         ;;
 
-    output.generate) msg="$1"; shift; _nl_send_event "output.generated" "$msg" "$@" ;;
-    output.fail)     msg="$1"; shift; _nl_send_event "output.failed"    "$msg" "$@" ;;
-    input.required)  msg="$1"; shift; _nl_send_event "input.required"   "$msg" "$@" ;;
-    input.approve)   msg="$1"; shift; _nl_send_event "input.approved"   "$msg" "$@" ;;
-    input.reject)    msg="$1"; shift; _nl_send_event "input.rejected"   "$msg" "$@" ;;
+    output.generate)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        _nl_resolve_creds "$_AGENT" || return 1
+        run_id=""; [ -n "$_LABEL" ] && run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        _nl_send "output.generated" "$msg" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
 
-    emit)
+    output.fail)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        _nl_resolve_creds "$_AGENT" || return 1
+        run_id=""; [ -n "$_LABEL" ] && run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        _nl_send "output.failed" "$msg" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    input.required)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        _nl_resolve_creds "$_AGENT" || return 1
+        run_id=""; [ -n "$_LABEL" ] && run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        _nl_send "input.required" "$msg" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    input.approve)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        _nl_resolve_creds "$_AGENT" || return 1
+        run_id=""; [ -n "$_LABEL" ] && run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        _nl_send "input.approved" "$msg" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    input.reject)
+        msg="$1"; shift
+        _nl_parse_flags "$@" || return 1
+        _nl_resolve_creds "$_AGENT" || return 1
+        run_id=""; [ -n "$_LABEL" ] && run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        _nl_send "input.rejected" "$msg" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
+        ;;
+
+    track)
         event="$1"; msg="$2"; shift 2
-        _nl_send_event "$event" "$msg" "$@"
-        printf '📡 Event emitted: %s\n' "$event"
+        _nl_parse_flags "$@" || return 1
+        _nl_resolve_creds "$_AGENT" || return 1
+        run_id=""; [ -n "$_LABEL" ] && run_id=$(_nl_read_pointer "$_AGENT" "$_LABEL")
+        _nl_send "$event" "$msg" "$_AGENT" "$_LABEL" "$run_id" \
+            "$_NL_TOKEN" "$_NL_SECRET" "$_TYPE" "$_IS_ACTIONABLE" \
+            "$_IMAGE_URL" "$_OPEN_URL" "$_DOWNLOAD_URL" "$_TAGS"
         ;;
 
     version) printf 'NotiLens v%s\n' "$VERSION" ;;
@@ -561,38 +803,45 @@ Usage:
   notilens remove-agent <agent>
 
 Task Lifecycle:
-  notilens task.start     --agent <agent> [--task <id>]
-  notilens task.progress  "msg" --agent <agent> [--task <id>]
-  notilens task.loop      "msg" --agent <agent> [--task <id>]
-  notilens task.retry           --agent <agent> [--task <id>]
-  notilens task.stop            --agent <agent> [--task <id>]
-  notilens task.error     "msg" --agent <agent> [--task <id>]
-  notilens task.fail      "msg" --agent <agent> [--task <id>]
-  notilens task.timeout   "msg" --agent <agent> [--task <id>]
-  notilens task.cancel    "msg" --agent <agent> [--task <id>]
-  notilens task.terminate "msg" --agent <agent> [--task <id>]
-  notilens task.complete  "msg" --agent <agent> [--task <id>]
+  notilens task.queue           --agent <agent> --task <label>
+  notilens task.start           --agent <agent> --task <label>
+  notilens task.progress  "msg" --agent <agent> --task <label>
+  notilens task.loop      "msg" --agent <agent> --task <label>
+  notilens task.retry           --agent <agent> --task <label>
+  notilens task.stop            --agent <agent> --task <label>
+  notilens task.pause     "msg" --agent <agent> --task <label>
+  notilens task.resume    "msg" --agent <agent> --task <label>
+  notilens task.wait      "msg" --agent <agent> --task <label>
+  notilens task.error     "msg" --agent <agent> --task <label>
+  notilens task.fail      "msg" --agent <agent> --task <label>
+  notilens task.timeout   "msg" --agent <agent> --task <label>
+  notilens task.cancel    "msg" --agent <agent> --task <label>
+  notilens task.terminate "msg" --agent <agent> --task <label>
+  notilens task.complete  "msg" --agent <agent> --task <label>
 
 Output / Input:
-  notilens output.generate "msg" --agent <agent> [--task <id>]
-  notilens output.fail     "msg" --agent <agent> [--task <id>]
-  notilens input.required  "msg" --agent <agent> [--task <id>]
-  notilens input.approve   "msg" --agent <agent> [--task <id>]
-  notilens input.reject    "msg" --agent <agent> [--task <id>]
+  notilens output.generate "msg" --agent <agent> [--task <label>]
+  notilens output.fail     "msg" --agent <agent> [--task <label>]
+  notilens input.required  "msg" --agent <agent> [--task <label>]
+  notilens input.approve   "msg" --agent <agent> [--task <label>]
+  notilens input.reject    "msg" --agent <agent> [--task <label>]
 
 Metrics:
-  notilens metric       tokens=512 cost=0.003 --agent <agent> --task <id>
-  notilens metric.reset tokens               --agent <agent> --task <id>
-  notilens metric.reset                      --agent <agent> --task <id>
+  notilens metric       tokens=512 cost=0.003 --agent <agent> --task <label>
+  notilens metric.reset tokens               --agent <agent> --task <label>
+  notilens metric.reset                      --agent <agent> --task <label>
 
 Generic:
-  notilens emit <event> "msg" --agent <agent>
+  notilens track <event> "msg" --agent <agent> [--task <label>]
 
 Options:
-  --agent <name>         --task <id>
   --type success|warning|urgent|info
   --image_url <url>      --open_url <url>      --download_url <url>
   --tags "tag1,tag2"     --is_actionable true|false
+
+Notes:
+  --task is a semantic label (e.g. email, report). task.start prints the run_id.
+  Concurrent runs of the same label never conflict — each gets a unique run_id.
 
 Other:
   notilens version
@@ -601,22 +850,7 @@ USAGE
     esac
 }
 
-# ── Helper: extract --agent and --task from args ──────────────────────────────
-
-_nl_parse_agent_task() {
-    _AGENT=""; _TASK_ID=""
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --agent) _AGENT="$2";   shift 2 ;;
-            --task)  _TASK_ID="$2"; shift 2 ;;
-            *) shift ;;
-        esac
-    done
-    [ -z "$_AGENT" ]   && printf 'Error: --agent is required\n' >&2 && return 1
-    [ -z "$_TASK_ID" ] && _TASK_ID="task_$(_nl_now_ms)"
-}
-
-# ── Standalone CLI entrypoint ─────────────────────────────────────────────────
+# ── Standalone CLI entrypoint ──────────────────────────────────────────────────
 
 # If run directly (not sourced), invoke notilens with all args
 if [ "$(basename "$0")" = "notilens.sh" ] || [ "$(basename "$0")" = "notilens" ]; then
